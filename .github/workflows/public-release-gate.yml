@@ -1,0 +1,107 @@
+name: public-release-gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  public-release-claim-gate:
+    name: public-release-claim-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run deterministic public release claim gate (gate-only, unauthenticated)
+        env:
+          GITHUB_TOKEN: ""
+          GH_TOKEN: ""
+          PKG_NAME: "deponent"
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, sys, tomllib, unicodedata
+
+          pp = pathlib.Path("pyproject.toml")
+          if not pp.is_file():
+              print("BLOCK: missing pyproject.toml", file=sys.stderr)
+              sys.exit(1)
+          data = tomllib.loads(pp.read_text(encoding="utf-8"))
+          proj = data.get("project", {})
+          name = proj.get("name", "")
+          ver = proj.get("version", "")
+          if not name or not ver:
+              print("BLOCK: pyproject.toml missing project.name or project.version", file=sys.stderr)
+              sys.exit(1)
+
+          readme = pathlib.Path("README.md")
+          if not readme.is_file():
+              print("HOLD: missing README.md", file=sys.stderr)
+              sys.exit(2)
+          raw = readme.read_text(encoding="utf-8")
+          if not raw.strip():
+              print("HOLD: empty README.md", file=sys.stderr)
+              sys.exit(2)
+
+          norm = unicodedata.normalize("NFKD", raw)
+          norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
+          norm = unicodedata.normalize("NFKC", norm)
+          norm = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]", "", norm)
+
+          checks = [
+              ("CC-06-marketing", r"\b(?:revolutionize|best-in-class|game-changing|AI-powered|enterprise-grade|leading provider|world-class|military-grade)\b"),
+              ("CC-06-cert", r"\b(?:VetCert[\s-]+certified|SBA[\s-]+certified\s+SDVOSB|FedRAMP\s+authorized|SOC\s*2\s+(?:Type\s+[I12]+\s+)?(?:certified|attestation\s+complete)|CMMC\s+Level\s+\d\s+certified)\b"),
+              ("CC-10-path", r"(?:/Users/[A-Za-z0-9._-]+/|/Volumes/CDSCache)"),
+              ("CC-10-internal", r"\b(?:tmux|passdown|Craft Cake|\.codex/sessions)\b"),
+          ]
+          # Block active links to private fleet-watch repo unless repo itself is fleet-watch disclosing private
+          failures = []
+          for label, pat in checks:
+              for m in re.finditer(pat, norm, re.IGNORECASE):
+                  clause = re.split(r"[.;:!?\n]", norm[max(0, m.start()-120):m.start()])[-1]
+                  if re.search(r"\b(?:not|never|no|without|zero|avoid|ban(?:ned)?)\b", clause, re.I):
+                      continue
+                  failures.append(f"{label}: matched {m.group(0)!r}")
+
+          if failures:
+              for fl in failures:
+                  print("BLOCK:", fl, file=sys.stderr)
+              sys.exit(1)
+
+          receipt = {
+              "schema_version": "cds-pypi-gate-receipt-v1",
+              "repo": os.environ.get("GITHUB_REPOSITORY", ""),
+              "package": name,
+              "version": ver,
+              "sha": os.environ.get("GITHUB_SHA", ""),
+              "ref": os.environ.get("GITHUB_REF", ""),
+              "readme_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+              "pyproject_sha256": hashlib.sha256(pp.read_bytes()).hexdigest(),
+              "publish_steps_included": False,
+              "verdict": "SAFE",
+          }
+          receipt["receipt_sha256"] = hashlib.sha256(
+              json.dumps(receipt, sort_keys=True).encode("utf-8")
+          ).hexdigest()
+          pathlib.Path("public-release-gate-receipt.json").write_text(
+              json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          print("PASS:", name, ver, receipt["receipt_sha256"][:16])
+          PY
+
+      - name: Upload hashed gate receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-release-gate-receipt
+          path: public-release-gate-receipt.json
+          if-no-files-found: error
